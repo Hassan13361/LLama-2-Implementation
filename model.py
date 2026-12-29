@@ -65,6 +65,132 @@ def apply_RoPE(x:torch.Tensor,freq_complex:torch.Tensor,device:str):
 
     return x_out.type_as(x).to(device)
 
+class RMSnorm(nn.Module):
+    def __init__(self, dim:int,eps:int=1e-6):
+        super().__init__()
+        self.eps=eps
+        self.dim=dim
+        self.gamma=nn.Parameter(torch.ones(self.dim))
+
+    def forward(self,a:torch.Tensor):
+    # norm=(B,seq_len,dim)*(B,seq_len,1)        
+        norm=a*torch.rsqrt(a.float().pow(2).mean(-1,keepdim=True)+self.eps)
+        return self.gamma *norm.type_as(a)
+
+def repeat(x:torch.tensor,n_rep:int):
+    batch_size,seq_len,n_kv_heads,head_dim=x.shape
+    if n_rep==1:
+        return x
+    else:
+        return (
+            #(B,seq_len,n_kv_heads,head_dim)
+            x[:,:,:,None,:head_dim]
+            .expand(batch_size,seq_len,n_kv_heads,n_rep,head_dim)
+            .reshape(batch_size,seq_len,n_kv_heads*n_rep,head_dim)
+        )
+
+class Selfattention(nn.Module):
+    def __init__(self, args:ModelArgs):
+        super().__init__()
+        self.n_kv_heads=args.n_heads if args.n_kv_heads is None else args.n_kv_heads
+        self.n_heads_q=args.n_heads
+
+        # Indicates how many times heads of the keys and values should be repeated to match heads of queries
+        self.n_rep=self.n_heads_q//self.n_kv_heads
+
+        # part of the dim that every head will get when it is splitted 
+        self.head_dim=args.dim//args.n_heads
+
+        self.w_q=nn.Linear(args.dim,args.n_heads*self.head_dim,bias=False)
+        self.w_k=nn.Linear(args.dim,self.n_kv_heads*self.head_dim,bias=False)
+        self.w_v=nn.Linear(args.dim,self.n_kv_heads*self.head_dim,bias=False)
+        self.w_o=nn.Linear(self.head_dim*args.n_heads,args.dim ,bias=False)
+
+        self.cache_k=torch.zeros((args.max_batch_size,args.max_seq_len,self.n_kv_heads,self.head_dim))
+        self.cache_v=torch.zeros((args.max_batch_size,args.max_seq_len,self.n_kv_heads,self.head_dim))
+
+    def forward(self,x:torch.Tensor,start_pos:int,freqs_complex:torch.Tensor,inference:bool=False):
+        batch_size,seq_len,_=x.shape #(B,1,dim)
+
+        xq=self.w_q(x) #(B,1,dim)--->(B,1,n_heads*head_dim:args.dim)
+        xv=self.w_v(x) #(B,1,dim)--->(B,1,n_kv_heads*head_dim)
+        xk=self.w_k(x) #(B,1,dim)--->(B,1,n_kv_heads*head_dim)
+
+        # (B,1,n_heads,head_dim)
+        xq=xq.reshape(batch_size,seq_len,self.n_heads_q,self.head_dim)
+        # (B,1,n_kv_heads,head_dim)
+        xv=xv.reshape(batch_size,seq_len,self.n_kv_heads,self.head_dim)
+        xk=xk.reshape(batch_size,seq_len,self.n_kv_heads,self.head_dim)
+
+        #Apply RoPE
+        xq=apply_RoPE(xq,freqs_complex,x.device)
+        xk=apply_RoPE(xk,freqs_complex,x.device)
+
+        if inference:
+            # Replace the entry in th cache for this token
+            #:batch_size is used if we have one token for may batches we replace the entry start pos
+            # particularly for every batch
+            self.cache_k[:batch_size,start_pos:start_pos+seq_len]=xk
+            self.cache_v[:batch_size,start_pos:start_pos+seq_len]=xv
+        
+            #Retrieve all the cached keys and values so far
+            # (B,seq_len_kv,H_KV,head_dim) seq_len_kv=start_pos because k and v contains all prev values
+            keys=self.cache_k[:batch_size,:start_pos+seq_len]
+            values=self.cache_v[:batch_size,:start_pos+seq_len]
+        else:
+            keys=xk
+            values=xv
+
+        # Repeat thr num of heads of K and V to reach the number of heads of queries
+            keys=repeat(keys,self.n_rep)
+            values=repeat(values,self.n_rep)
+
+        xq=xq.transpose(1,2)
+        keys=keys.transpose(1,2)
+        values=values.transpose(1,2)
+
+        scores=nn.functional.scaled_dot_product_attention(xq,keys,values,is_causal=True)
+        scores=scores.transpose(1,2).contiguous().view(batch_size,seq_len,-1)
+        return self.w_o(scores)
+
+class feedforwardnet(nn.Module):
+    def __init__(self, args:ModelArgs):
+        super().__init__()
+        hidden_dim=args.dim*4
+        hidden_dim=int(2*hidden_dim/3)
+        if args.ffn_multiple_of is not None:
+            hidden_dim=int(hidden_dim*args.ffn_multiple_of)
+
+        #Round the hidden_dim to the nearest multiple of the multiple_of parameter
+        hidden_dim=args.multiple_of*((hidden_dim+args.multiple_of-1)//args.multiple_of)
+
+        self.w1=nn.Linear(args.dim,hidden_dim,bias=False)
+        self.v1=nn.Linear(args.dim,hidden_dim,bias=False)
+        self.w2=nn.Linear(hidden_dim,args.dim)
+
+    def forward(self,x:torch.tensor):
+        return self.w2((F.silu(self.w1(x))*self.v1(x)))
+    
+class EncoderBlock(nn.Module):
+    def __init__(self, args:ModelArgs):
+        super().__init__()
+        self.dim=args.dim
+        self.n_heads=args.n_heads
+        self.head_dim=args.dim//args.n_heads
+
+        self.attention=Selfattention(args)
+        self.feedforward=feedforwardnet(args)
+
+        #RMS before attention
+        self.attention_norm=RMSnorm(dim=args.dim,eps=args.norm_eps)
+        #RMS before feedforward
+        self.feedforward_norm=RMSnorm(dim=args.dim,eps=args.norm_eps)
+
+    def forward(self,x:torch.Tensor,start_pos:int,freq_complex:torch.Tensor): #Start_pos =pos of token
+        h=x+self.attention(self.attention_norm(x),start_pos,freq_complex)
+        out=h+self.feedforward(self.feedforward_norm(h))
+        return out
+
 class Transformer(nn.Module):
     def __init__(self, args:ModelArgs):
         super().__init__()
