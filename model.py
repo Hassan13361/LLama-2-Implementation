@@ -140,7 +140,6 @@ class Selfattention(nn.Module):
         else:
             keys=xk
             values=xv
-
         # Repeat thr num of heads of K and V to reach the number of heads of queries
             keys=repeat(keys,self.n_rep)
             values=repeat(values,self.n_rep)
@@ -149,7 +148,12 @@ class Selfattention(nn.Module):
         keys=keys.transpose(1,2)
         values=values.transpose(1,2)
 
-        scores=nn.functional.scaled_dot_product_attention(xq,keys,values,is_causal=True)
+        scores=(xq@keys.transpose(-1,-2))*self.head_dim**-0.5
+        if not inference:
+            mask = torch.triu(torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool),diagonal=1)
+            scores = scores.masked_fill(mask, float("-inf"))
+        scores=F.softmax(scores.float(),dim=-1).type_as(x)
+        scores=scores@values
         scores=scores.transpose(1,2).contiguous().view(batch_size,seq_len,-1)
         return self.w_o(scores)
 
