@@ -1,5 +1,9 @@
 # LLaMA 2 7B — From-Scratch PyTorch Implementation
 
+## Architecture
+
+![LLaMA 2 Architecture](architecture.png)
+
 A from-scratch implementation of the **LLaMA 2 7B architecture using PyTorch**, focused on understanding the internal workings of Large Language Models and performing inference with pretrained model weights.
 
 The complete model architecture was implemented manually rather than using an existing LLaMA implementation. After building the architecture, pretrained LLaMA 2 7B weights were obtained from Hugging Face and loaded into the custom implementation to generate text.
