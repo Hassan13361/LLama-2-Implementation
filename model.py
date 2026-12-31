@@ -109,7 +109,7 @@ class Selfattention(nn.Module):
         self.cache_k=torch.zeros((args.max_batch_size,args.max_seq_len,self.n_kv_heads,self.head_dim))
         self.cache_v=torch.zeros((args.max_batch_size,args.max_seq_len,self.n_kv_heads,self.head_dim))
 
-    def forward(self,x:torch.Tensor,start_pos:int,freqs_complex:torch.Tensor,inference:bool=False):
+    def forward(self,x:torch.Tensor,start_pos:int,freqs_complex:torch.Tensor):
         batch_size,seq_len,_=x.shape #(B,1,dim)
 
         xq=self.w_q(x) #(B,1,dim)--->(B,1,n_heads*head_dim:args.dim)
@@ -126,7 +126,7 @@ class Selfattention(nn.Module):
         xq=apply_RoPE(xq,freqs_complex,x.device)
         xk=apply_RoPE(xk,freqs_complex,x.device)
 
-        if inference:
+        if seq_len==1: # When we inference one token at a time
             # Replace the entry in th cache for this token
             #:batch_size is used if we have one token for may batches we replace the entry start pos
             # particularly for every batch
@@ -149,7 +149,7 @@ class Selfattention(nn.Module):
         values=values.transpose(1,2)
 
         scores=(xq@keys.transpose(-1,-2))*self.head_dim**-0.5
-        if not inference:
+        if seq_len!=1: # We inference one token at a time
             mask = torch.triu(torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool),diagonal=1)
             scores = scores.masked_fill(mask, float("-inf"))
         scores=F.softmax(scores.float(),dim=-1).type_as(x)
