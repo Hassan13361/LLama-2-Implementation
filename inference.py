@@ -174,3 +174,10 @@ if __name__=='__main__':
         device=device
     )
     print("ALL OK") 
+
+    # Inference the model
+    out_tokens,out_text=model.text_completion(prompts,max_gen_len=64)
+    assert len(out_text)==len(prompts)
+    for i in range(len(out_text)):
+        print(f'{out_text[i]}')
+        print("*"*50)
